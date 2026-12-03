@@ -73,9 +73,12 @@ def _run_job_locked(job_id: str, config: JobConfig) -> None:
     output_dir = run_path(job_id)
     process = TargetProcess(config, output_dir)
     progress = {"phase": "starting", "pages": 0, "requests": 0, "findings": 0}
+    started_modules: list[str] = []
     update_job(job_id, status="running", progress=progress)
 
     def set_progress(value: dict) -> None:
+        if value.get("phase") == "probing" and value.get("module"):
+            started_modules.append(value["module"])
         progress.update(value)
         update_job(job_id, progress=progress)
 
@@ -92,6 +95,7 @@ def _run_job_locked(job_id: str, config: JobConfig) -> None:
         budget = Budget(config.max_requests)
         set_progress({"phase": "exploring"})
         crawled = crawl(config, output_dir, scope, budget, set_progress, process)
+        browser_request_count = budget.count
         set_progress({"phase": "probing", "pages": len(crawled["pages"])})
         engine = ProbeEngine(config, scope, budget, crawled, output_dir, set_progress)
         probe_findings, notes = engine.run()
@@ -125,6 +129,12 @@ def _run_job_locked(job_id: str, config: JobConfig) -> None:
             "findings": findings,
             "static_analysis": source_result, "coverage": coverage,
             "notes": notes,
+            "started_modules": started_modules,
+            "request_usage": {
+                "limit": budget.maximum,
+                "browser": crawled["browser_requests"],
+                "checks": budget.count - browser_request_count,
+            },
             "request_count": budget.count,
             "elapsed_seconds": round(time.monotonic() - started, 2),
         })

@@ -141,6 +141,7 @@ def _login(page, config: JobConfig, scope: Scope, events: list[dict]) -> str:
 def crawl(config: JobConfig, run_dir: Path, scope: Scope, budget: Budget,
           progress, target_process=None) -> dict:
     started = time.monotonic()
+    browser_requests = {"documents": 0, "resources": 0}
     explore_limit = (
         max(1, config.max_requests // 2)
         if config.modules else config.max_requests
@@ -166,9 +167,12 @@ def crawl(config: JobConfig, run_dir: Path, scope: Scope, budget: Budget,
 
         def route_request(route):
             request = route.request
-            if request.is_navigation_request() and not scope.allows(request.url):
+            is_navigation = request.is_navigation_request()
+            if is_navigation and not scope.allows(request.url):
                 route.abort()
             elif budget.count < explore_limit and budget.take():
+                kind = "documents" if is_navigation else "resources"
+                browser_requests[kind] += 1
                 route.continue_()
             else:
                 route.abort()
@@ -302,5 +306,6 @@ def crawl(config: JobConfig, run_dir: Path, scope: Scope, budget: Budget,
         "pages": pages, "forms": list(unique_forms.values()),
         "events": events, "findings": findings, "state_edges": state_edges,
         "auth_status": auth_status, "cookies": cookies,
+        "browser_requests": {**browser_requests, "limit": explore_limit},
         "elapsed_seconds": round(time.monotonic() - started, 2),
     }
