@@ -62,6 +62,32 @@ code\scripts\start.cmd
 
 时间限制会在操作及请求边界检查，在途网络、浏览器关闭和报告写入可能使实际用时略超过设定值。
 
+## 端口占用与本机 phpStudy
+
+Windows 的 10048 表示监听地址和端口已被占用。平台使用 8000，项目附带测试站使用 8777。新的 cmd 启动脚本会先检查，已有同类型服务时显示地址并返回成功，其他服务占用时提示核对 PID。需要重启以加载修改时，在原窗口按 Ctrl+C，再重新运行脚本。
+
+```bat
+netstat -ano | findstr :8000
+netstat -ano | findstr :8777
+```
+
+本机 phpStudy 的正式站点映射为 DVWA 使用 `http://localhost/`、sqli-labs 使用 `http://127.0.0.1/`。Web 使用 Nginx 1.15.11，数据库为 MySQL 5.7.26。2026-12-11 发现 Windows 服务停止且当前用户无服务启动权限，随后用仅绑定本机的临时进程验证了两个现有项目。临时 DVWA 在 8780，sqli-labs 在 8781。两站数据库配置均遇到 MySQL 1045，需同步实际账号口令后才能继续。
+
+完整运行结果、配置文件位置、管理员启动方法、临时进程说明及正常数据库关闭方式见[本机靶场排查](reports/2026-12-11-本机靶场排查.md)。原始报告可在本机任务历史中查看。先修复普通页面的数据库连接，再进行后续测试。
+
+## Git 凭据修复
+
+用 cmd 执行以下命令，通过浏览器重新登录。推送时仅使用 Credential Manager，避免旧 store 凭据继续影响本次推送。
+
+```bat
+cd /d G:\software_safety
+git credential-manager github login --username R4innnnn --browser --force
+git -c safe.directory=G:/software_safety -c credential.helper= -c credential.helper=manager push origin main
+git -c safe.directory=G:/software_safety status -sb
+```
+
+网页确认账号对本仓库有写入权限，完成授权后回到 cmd。不要把账号密码或令牌贴入对话、源码和报告。
+
 ## 两种输入
 
 ### 1. 网址黑盒

@@ -50,9 +50,10 @@ class ReportSite(BaseHTTPRequestHandler):
     def do_GET(self):
         pages = {
             "/": (200, "text/html", '<link rel="stylesheet" href="/style.css">'
-                  '<a href="/error">Error page</a>'),
+                  '<a href="/error">Error page</a><a href="/database">Database page</a>'),
             "/style.css": (200, "text/css", "body { color: #17243a; }"),
             "/error": (500, "text/plain", "Controlled service error"),
+            "/database": (200, "text/html", "Failed to connect to MySQL"),
         }
         status, mime, content = pages.get(self.path, (404, "text/plain", "Not found"))
         self.send_response(status)
@@ -79,7 +80,7 @@ def test_normal_url_job_reports_navigation_resource_and_runtime_error(tmp_path, 
                 job = wait_job(client, response.json()["id"])
                 assert job["status"] == "completed", job.get("error")
                 usage = job["result"]["request_usage"]
-                assert usage["browser"]["documents"] == 2
+                assert usage["browser"]["documents"] == 3
                 assert usage["browser"]["resources"] >= 1
                 assert usage["checks"] == 0
                 assert job["result"]["request_count"] == (
@@ -92,6 +93,7 @@ def test_normal_url_job_reports_navigation_resource_and_runtime_error(tmp_path, 
                 assert report.status_code == 200
                 assert "未启用漏洞模块" in report.text
                 assert "服务返回 5xx" in report.text
+                assert "页面显示数据库连接错误" in report.text
                 detail = client.get(f"/api/jobs/{job['id']}/artifact/finding-001.html")
                 assert detail.status_code == 200
                 assert "<td>HTTP 状态</td><td>500</td>" in detail.text

@@ -95,7 +95,7 @@ class TargetProcess:
             try:
                 if budget and not budget.take("readiness"):
                     raise RuntimeError(budget.global_reason())
-                with httpx.Client(timeout=max(0.01, min(2, deadline - time.monotonic())),
+                with httpx.Client(timeout=max(0.01, min(5, deadline - time.monotonic())),
                                   follow_redirects=False) as client:
                     response = client.get(self.config.target_url)
                 if response.status_code < 600:

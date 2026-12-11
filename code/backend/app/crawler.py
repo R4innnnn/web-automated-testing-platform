@@ -24,6 +24,10 @@ FATAL_PAGE_ERROR = re.compile(
     r"(?:Fatal error\s*:|Uncaught [A-Za-z_]+Exception|"
     r"Traceback \(most recent call last\))", re.I
 )
+DATABASE_PAGE_ERROR = re.compile(
+    r"(?:Failed to connect to MySQL|Unable to connect to the database|"
+    r"SQLSTATE\[HY000\]\s*\[1045\])", re.I
+)
 
 
 def normalise_url(url: str) -> str:
@@ -234,6 +238,14 @@ def crawl(config: JobConfig, run_dir: Path, scope: Scope, budget: Budget,
                         "module": "runtime", "title": "服务返回 5xx",
                         "severity": "medium", "confidence": "observed",
                         "url": final_url, "evidence": {"status": status},
+                        "screenshot": item["screenshot"],
+                    })
+                elif DATABASE_PAGE_ERROR.search(html):
+                    findings.append({
+                        "module": "runtime", "title": "页面显示数据库连接错误",
+                        "severity": "medium", "confidence": "observed",
+                        "url": final_url,
+                        "evidence": {"status": status, "signal": "数据库连接失败特征"},
                         "screenshot": item["screenshot"],
                     })
                 elif FATAL_PAGE_ERROR.search(
