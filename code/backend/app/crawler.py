@@ -4,7 +4,6 @@ import hashlib
 import random
 import re
 import time
-from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
@@ -13,6 +12,8 @@ from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
 from .models import JobConfig
+from .budget import Budget
+from .browser import launch_browser
 from .scope import Scope
 
 
@@ -23,18 +24,6 @@ FATAL_PAGE_ERROR = re.compile(
     r"(?:Fatal error\s*:|Uncaught [A-Za-z_]+Exception|"
     r"Traceback \(most recent call last\))", re.I
 )
-
-
-@dataclass
-class Budget:
-    maximum: int
-    count: int = 0
-
-    def take(self) -> bool:
-        if self.count >= self.maximum:
-            return False
-        self.count += 1
-        return True
 
 
 def normalise_url(url: str) -> str:
@@ -142,9 +131,8 @@ def crawl(config: JobConfig, run_dir: Path, scope: Scope, budget: Budget,
           progress, target_process=None) -> dict:
     started = time.monotonic()
     browser_requests = {"documents": 0, "resources": 0}
-    explore_limit = (
-        max(1, config.max_requests // 2)
-        if config.modules else config.max_requests
+    explore_deadline = min(
+        budget.deadline, started + config.exploration_timeout_seconds
     )
     frontier = [normalise_url(config.target_url)]
     queued = set(frontier)
@@ -161,8 +149,9 @@ def crawl(config: JobConfig, run_dir: Path, scope: Scope, budget: Budget,
     screenshots = run_dir / "screenshots"
     screenshots.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True)
+        browser = launch_browser(playwright)
         context = browser.new_context(ignore_https_errors=False)
+        context.set_default_timeout(5000)
         page = context.new_page()
 
         def route_request(route):
@@ -170,25 +159,30 @@ def crawl(config: JobConfig, run_dir: Path, scope: Scope, budget: Budget,
             is_navigation = request.is_navigation_request()
             if is_navigation and not scope.allows(request.url):
                 route.abort()
-            elif budget.count < explore_limit and budget.take():
+            elif time.monotonic() < explore_deadline and budget.take(
+                "document" if is_navigation else "resource"
+            ):
                 kind = "documents" if is_navigation else "resources"
                 browser_requests[kind] += 1
                 route.continue_()
             else:
                 route.abort()
 
-        page.route("**/*", route_request)
+        context.route("**/*", route_request)
+        page.on("popup", lambda popup: popup.close())
+        context.set_default_navigation_timeout(max(
+            1, min(12000, int((explore_deadline - time.monotonic()) * 1000))
+        ))
         page.on("pageerror", lambda error: page_errors.append(str(error)[:500]))
         auth_status = _login(page, config, scope, events)
         while frontier and len(pages) < config.max_pages:
-            if time.monotonic() - started > config.timeout_seconds:
-                events.append({"action": "stop", "reason": "时间预算已耗尽"})
+            if time.monotonic() >= explore_deadline:
+                events.append({"action": "stop", "reason": "探索阶段时间上限已达到"})
                 break
-            if budget.count >= explore_limit:
+            if budget.global_reason():
                 events.append({
                     "action": "stop",
-                    "reason": "探索阶段配额已用完，剩余请求留给安全检测"
-                    if config.modules else "请求预算已耗尽",
+                    "reason": budget.global_reason(),
                 })
                 break
             index = -1 if config.algorithm == "dfs" else (
@@ -201,7 +195,9 @@ def crawl(config: JobConfig, run_dir: Path, scope: Scope, budget: Budget,
             seen.add(url)
             before_errors = len(page_errors)
             try:
-                response = page.goto(url, wait_until="domcontentloaded", timeout=12000)
+                remaining_ms = max(1, int((explore_deadline - time.monotonic()) * 1000))
+                response = page.goto(url, wait_until="domcontentloaded",
+                                     timeout=min(12000, remaining_ms))
                 page.wait_for_timeout(150)
                 final_url = page.url
                 if not scope.allows(final_url):
@@ -214,7 +210,7 @@ def crawl(config: JobConfig, run_dir: Path, scope: Scope, budget: Budget,
                 screenshot_name = f"page-{len(pages)+1:03d}.png"
                 screenshot_path = screenshots / screenshot_name
                 page.screenshot(path=str(screenshot_path), full_page=True,
-                                timeout=8000)
+                                timeout=max(1, min(8000, int((explore_deadline - time.monotonic()) * 1000))))
                 key = state_key(final_url, html)
                 item = {
                     "url": final_url, "status": status, "state": key,
@@ -288,6 +284,10 @@ def crawl(config: JobConfig, run_dir: Path, scope: Scope, budget: Budget,
                     break
         cookies = context.cookies()
         browser.close()
+    if budget.resource_blocked:
+        events.append({"action": "resource_limit", "reason": "部分浏览器资源被额度限制拦截，页面可能加载不完整"})
+    if frontier and len(pages) >= config.max_pages:
+        events.append({"action": "stop", "reason": "探索页面上限已达到"})
     # Query parameters of visited links are testable even without a form.
     for seen_url in seen:
         parsed = urlparse(seen_url)
@@ -306,6 +306,6 @@ def crawl(config: JobConfig, run_dir: Path, scope: Scope, budget: Budget,
         "pages": pages, "forms": list(unique_forms.values()),
         "events": events, "findings": findings, "state_edges": state_edges,
         "auth_status": auth_status, "cookies": cookies,
-        "browser_requests": {**browser_requests, "limit": explore_limit},
+        "browser_requests": {**browser_requests, "resource_limit": budget.resource_limit},
         "elapsed_seconds": round(time.monotonic() - started, 2),
     }

@@ -14,24 +14,59 @@
 | `prompt/完整对话记录.md` | 用户和模型的可见对话、关键执行记录 |
 | `reports/2026-10-10-靶场检测结果.md` | 本机验证站与公开练习靶场的实际检测结果及证据边界 |
 | `reports/2026-12-03-报告与复测.md` | 请求预算设计复盘、新版报告与验证结果 |
+| `reports/2026-12-11-独立额度验收.md` | 独立额度、cmd 运行入口和实际界面验收 |
 | `prompt/资料` | 用户提供的本地参考资料；第三方 PDF 不随公开仓库发布 |
 
 ## 环境与安装
 
-已在 Windows、Python 3.11、Node.js 20.15 上验证。需要 Python、Node/npm 与 Chromium 浏览器下载权限；无需 Docker。PowerShell 在仓库根目录执行：
+已在 Windows、Python 3.11、Node.js 20.15 上验证。需要 Python、Node/npm 与 Chromium 浏览器下载权限。打开 Windows **命令提示符 cmd**，执行：
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\code\scripts\setup.ps1
-powershell -ExecutionPolicy Bypass -File .\code\scripts\start.ps1
+```bat
+cd /d G:\software_safety
+code\scripts\setup.cmd
+code\scripts\start.cmd
 ```
 
-浏览器打开 `http://127.0.0.1:8000`。后端只监听本机地址。首次安装脚本会创建 Python 虚拟环境、安装依赖、安装 Playwright Chromium、构建前端。以后只需运行 `start.ps1`。停止平台时在启动终端按 `Ctrl+C`。
+浏览器打开 `http://127.0.0.1:8000`。后端只监听本机地址。首次安装脚本会创建 Python 虚拟环境、安装依赖、安装 Playwright Chromium、构建前端。以后只需运行 `code\scripts\start.cmd`。停止平台时在启动终端按 `Ctrl+C`。每一步失败都会返回非零退出码。
+
+若电脑已经安装 Google Chrome，可在运行安装、启动或测试脚本前选择该浏览器。安装入口将跳过 Chromium 下载。
+
+```bat
+set WEBTEST_BROWSER_CHANNEL=chrome
+code\scripts\setup.cmd
+code\scripts\start.cmd
+```
+
+新开 cmd 窗口需要重新设置该变量。若要恢复使用 Playwright Chromium，执行 `set WEBTEST_BROWSER_CHANNEL=`，再运行安装脚本。修改前端源码后，在 `code\frontend` 目录运行 `npm.cmd run build`。
+
+### 旧 PowerShell 命令报错原因
+
+原安装脚本使用 UTF-8 无 BOM，Windows PowerShell 5.1 默认按系统编码解析，导致中文消息乱码并触发 `TerminatorExpectedAtEndOfString`。本次已复现该错误。新的 cmd 脚本采用 ASCII 内容和 CRLF 换行。保留的三个 PowerShell 入口也已移除非 ASCII 消息，并通过 PowerShell 5.1 语法解析。建议使用本页 cmd 命令。
+
+## 独立额度
+
+在页面“运行参数”中设置以下限制。旧 API 的 `max_requests` 继续表示全局上限，旧任务记录可以正常查看。
+
+| 参数 | 默认值 | 含义 |
+| --- | --- | --- |
+| 最多页面 `max_pages` | 20 | 探索阶段保存的页面数上限 |
+| 资源请求 `max_resource_requests` | 200 | 所有浏览器上下文的脚本、样式、图片、XHR/fetch 请求合计，可设为 0 |
+| 每模块默认额度 `module_request_limit` | 40 | 每个所选检测模块独立使用的检测请求数 |
+| 单模块额度 `module_request_limits` | 空 | 页面勾选模块后可单独覆盖，例如配置弱项 10 次、信息泄漏 5 次 |
+| 探索时间 `exploration_timeout_seconds` | 60 秒 | 探索阶段的时间限制 |
+| 每模块时间 `module_timeout_seconds` | 30 秒 | 每个模块分别计算的执行时间 |
+| 总时间 `timeout_seconds` | 180 秒 | 从目标启动、就绪检查开始计算任务期限 |
+| 全局请求 `max_requests` | 1000 | 就绪检查、导航、资源和模块检测请求合计 |
+
+取消“探索占一半请求额度”的分配方式。资源被限制后，仍可导航后续页面，但页面可能加载不完整，报告会记录影响。单个模块请求或时间用完后继续下一模块。全局请求或任务时间用完后停止新请求，尚未启动的模块显示“未运行”，已经启动而受限的模块记录中断原因。资源请求进入资源额度，模块的导航和直接 HTTP 请求进入对应模块额度，所有获准请求同时进入全局计数。
+
+时间限制会在操作及请求边界检查，在途网络、浏览器关闭和报告写入可能使实际用时略超过设定值。
 
 ## 两种输入
 
 ### 1. 网址黑盒
 
-选择“网址 · 黑盒”，填写完整的 HTTP(S) 网址。**不勾选任何安全模块即可点击“开始测试”**，无需授权表单。平台会按广度、深度或随机顺序访问站内链接和 GET 表单，记录页面截图、状态、请求计数、HTTP 5xx、页面显示的服务端致命错误、站内 404 和浏览器脚本异常。仅凭远程 HTTP 500 或连接失败无法证明服务进程崩溃。勾选安全模块时，探索阶段最多使用一半请求预算，给漏洞检测留出余量。
+选择“网址 · 黑盒”，填写完整的 HTTP(S) 网址。**不勾选任何安全模块即可点击“开始测试”**，无需授权表单。平台会按广度、深度或随机顺序访问站内链接和 GET 表单，记录页面截图、状态、请求计数、HTTP 5xx、页面显示的服务端致命错误、站内 404 和浏览器脚本异常。仅凭远程 HTTP 500 或连接失败无法证明服务进程崩溃。
 
 本机地址和私有网段的安全测试不弹远程授权对话框。非本机公开网址只有在勾选需要主动探测的模块时才会显示风险提示，并要求填写目标范围及授权依据。配置弱项的被动头部和 Cookie 检查不触发主动测试确认；公开网址无授权声明时不会执行其主动 CORS 验证。平台会把跳出范围的主页面导航拦截，探测请求也限定同一站点和路径前缀。平台无法自动证明用户的授权声明真实有效。
 
@@ -70,22 +105,41 @@ powershell -ExecutionPolicy Bypass -File .\code\scripts\start.ps1
 
 新版报告的操作见[报告查看录像](video/report-review.webm)。
 
+独立额度配置与任务执行见[额度演示录像](video/independent-quotas.webm)，本轮结果见[独立额度验收](reports/2026-12-11-独立额度验收.md)。
+
 ## 本机验证
 
 项目附带**刻意存在漏洞**的最小测试站，只用于检验扫描器。另开终端运行：
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\code\scripts\run_fixture.ps1
+```bat
+cd /d G:\software_safety
+code\scripts\run_fixture.cmd
 ```
 
 然后在平台填写 `http://127.0.0.1:8777/`。不选模块可验证基础探索；勾选模块可验证各检测器。该测试站只绑定 `127.0.0.1`，不要部署到公网。
 
 后端集成测试：
 
-```powershell
-.\code\backend\.venv\Scripts\python.exe -m pip install -r .\code\backend\requirements-dev.txt
-.\code\backend\.venv\Scripts\python.exe -m pytest -q .\code\backend\tests
+```bat
+cd /d G:\software_safety
+code\scripts\test.cmd
 ```
+
+只测试独立额度、资源耗尽和后续模块继续执行：
+
+```bat
+code\backend\.venv\Scripts\python.exe -m pytest code\backend\tests\test_budget.py -q
+```
+
+### 页面验收方案
+
+1. 启动平台和本机测试站，填入 `http://127.0.0.1:8777/`，不勾选模块，预期直接创建任务并捕获运行错误。
+2. 勾选“信息泄漏”和“配置弱项”，资源上限设 1，信息泄漏单独额度设 2，全局上限设 100。预期资源被拦截时仍继续探索；信息泄漏用完 2 次额度后报告中断；配置弱项随后执行。
+3. 把全局上限设为 1，重新提交。预期后续模块显示“未运行”，原因是全局上限达到，已用次数不超过 1。
+4. 源码模式填写目录、就绪网址和现有服务或启动命令，预期动态探索和静态候选记录均可查看。
+5. 对公开网址选主动模块，预期先显示授权范围确认。报告查看每模块实际额度、用量和影响问题。
+
+自动测试的资源密集页面由测试自身在 127.0.0.1 随机端口提供，无需先运行 8777 测试站。Daybreak 已从本项目操作流程中停用。
 
 公开练习靶场只作为最后的可用性演示。[Pentest Ground](https://pentest-ground.com/) 的官方页面允许扫描站内靶机，并注明靶机每 30 分钟重置、多人共享。2026-10-09 对其 DVWA 入口进行了**不选安全模块**的黑盒探索：4 个页面、20 次预算内请求、无授权弹窗、无已证实 Bug。正式演示前仍应再次核对其规则、目标范围与可用性。用户已部署的 DVWA 与 sqli-labs 可作为本机测试目标；本次验收时本机 80 端口未提供服务，因此没有把这两个靶场记为已测通过。
 

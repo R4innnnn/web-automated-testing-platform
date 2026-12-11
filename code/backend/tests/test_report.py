@@ -84,6 +84,7 @@ def test_normal_url_job_reports_navigation_resource_and_runtime_error(tmp_path, 
                 assert usage["checks"] == 0
                 assert job["result"]["request_count"] == (
                     usage["browser"]["documents"] + usage["browser"]["resources"]
+                    + usage.get("readiness", 0)
                 )
                 assert job["result"]["started_modules"] == []
                 report_url = f"/api/jobs/{job['id']}/report"

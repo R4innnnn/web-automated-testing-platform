@@ -74,7 +74,12 @@ class JobConfig(BaseModel):
     algorithm: Literal["bfs", "dfs", "random"] = "bfs"
     seed: int | None = None
     max_pages: int = Field(default=20, ge=1, le=100)
-    max_requests: int = Field(default=150, ge=1, le=1000)
+    max_requests: int = Field(default=1000, ge=1, le=10000)
+    max_resource_requests: int = Field(default=200, ge=0, le=5000)
+    module_request_limit: int = Field(default=40, ge=1, le=1000)
+    module_request_limits: dict[Module, int] = Field(default_factory=dict)
+    exploration_timeout_seconds: int = Field(default=60, ge=1, le=1800)
+    module_timeout_seconds: int = Field(default=30, ge=1, le=1800)
     timeout_seconds: int = Field(default=180, ge=15, le=1800)
     request_delay_ms: int = Field(default=300, ge=0, le=10000)
     modules: list[Module] = Field(default_factory=list)
@@ -107,6 +112,8 @@ class JobConfig(BaseModel):
                 if parsed.username or parsed.password:
                     raise ValueError("请在登录配置中填写账号，不要放入网址")
         self.modules = list(dict.fromkeys(self.modules))
+        if any(value < 1 or value > 1000 for value in self.module_request_limits.values()):
+            raise ValueError("单模块请求额度须在 1 到 1000 之间")
         return self
 
     @property

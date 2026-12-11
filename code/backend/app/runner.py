@@ -70,6 +70,14 @@ def run_job(job_id: str, config: JobConfig) -> None:
 
 def _run_job_locked(job_id: str, config: JobConfig) -> None:
     started = time.monotonic()
+    budget = Budget(
+        config.max_requests,
+        resource_limit=config.max_resource_requests,
+        module_limit=config.module_request_limit,
+        module_limits={key.value: value for key, value in config.module_request_limits.items()},
+        timeout_seconds=config.timeout_seconds,
+        module_timeout_seconds=config.module_timeout_seconds,
+    )
     output_dir = run_path(job_id)
     process = TargetProcess(config, output_dir)
     progress = {"phase": "starting", "pages": 0, "requests": 0, "findings": 0}
@@ -86,16 +94,14 @@ def _run_job_locked(job_id: str, config: JobConfig) -> None:
         validate_authorization(config)
         scope = Scope(config)
         process.start()
-        process.wait_ready()
+        process.wait_ready(timeout=min(25, budget.remaining()), budget=budget)
         set_progress({"phase": "source_analysis"})
         source_result = (
             scan_source(config.source_dir or "")
             if config.mode == "source" else None
         )
-        budget = Budget(config.max_requests)
         set_progress({"phase": "exploring"})
         crawled = crawl(config, output_dir, scope, budget, set_progress, process)
-        browser_request_count = budget.count
         set_progress({"phase": "probing", "pages": len(crawled["pages"])})
         engine = ProbeEngine(config, scope, budget, crawled, output_dir, set_progress)
         probe_findings, notes = engine.run()
@@ -130,10 +136,13 @@ def _run_job_locked(job_id: str, config: JobConfig) -> None:
             "static_analysis": source_result, "coverage": coverage,
             "notes": notes,
             "started_modules": started_modules,
-            "request_usage": {
-                "limit": budget.maximum,
-                "browser": crawled["browser_requests"],
-                "checks": budget.count - browser_request_count,
+            "module_results": engine.module_results,
+            "request_usage": budget.usage(),
+            "limits": {
+                "pages": config.max_pages,
+                "exploration_seconds": config.exploration_timeout_seconds,
+                "module_seconds": config.module_timeout_seconds,
+                "task_seconds": config.timeout_seconds,
             },
             "request_count": budget.count,
             "elapsed_seconds": round(time.monotonic() - started, 2),

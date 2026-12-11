@@ -67,11 +67,12 @@ def _module_rows(result: dict, active: list[dict]) -> list[tuple]:
         "请求预算已耗尽，后续模块未执行", "时间预算已耗尽，后续模块未执行",
     }), "")
     for module in result.get("modules", []):
+        execution = result.get("module_results", {}).get(module, {})
         matching = [f for f in active if f.get("module") == module]
         confirmed = sum(f.get("confidence") == "confirmed" for f in matching)
         pending = len(matching) - confirmed
         error_prefix = f"{module} 检测器异常："
-        reason = issues.get(module) or next((
+        reason = execution.get("reason") or issues.get(module) or next((
             "检测器执行中断。" + note.removeprefix(error_prefix)
             for note in notes if note.startswith(error_prefix)
         ), "")
@@ -81,7 +82,7 @@ def _module_rows(result: dict, active: list[dict]) -> list[tuple]:
                 status += f"，另有 {pending} 条待复核线索"
         elif pending:
             status = f"未检出漏洞，有 {pending} 条待复核线索"
-        elif old_budget_stop or (started is not None and module not in started):
+        elif execution.get("status") == "not_run" or old_budget_stop or (started is not None and module not in started):
             status = "未运行"
             if old_budget_stop:
                 reason = "探索阶段用完了请求预算"
@@ -91,6 +92,9 @@ def _module_rows(result: dict, active: list[dict]) -> list[tuple]:
             status = "未检出漏洞"
         else:
             status = "执行情况未记录"
+        count = execution.get("requests")
+        if count is not None:
+            reason = (reason + "。 " if reason else "") + f"检测请求 {count} / {execution.get('limit', '—')} 次"
         rows.append((esc(MODULES.get(module, module)), esc(status), esc(reason or "—")))
     return rows
 
@@ -100,6 +104,20 @@ def _request_usage(result: dict) -> str:
     browser = usage.get("browser", {})
     if not browser:
         return "<p>这份历史记录只保留了总请求计数。</p>"
+    if "resource_limit" in browser:
+        rows = [
+            ("就绪检查", esc(usage.get("readiness", 0))),
+            ("探索导航", esc(browser.get("documents", 0))),
+            ("资源请求 / 独立上限", esc(f"{browser.get('resources', 0)} / {browser['resource_limit']}")),
+            ("拦截的资源请求", esc(browser.get("blocked_resources", 0))),
+            ("检测请求合计", esc(usage.get("checks", 0))),
+            ("全局已用 / 上限", esc(f"{usage.get('total', result.get('request_count', 0))} / {usage.get('limit', '—')}")),
+        ]
+        rows.extend(
+            (esc(MODULES.get(name, name)), esc(f"{count} / {usage.get('module_limits', {}).get(name, '—')}"))
+            for name, count in usage.get("module_counts", {}).items()
+        )
+        return _table(("计数项", "次数"), rows)
     return _table(("计数项", "次数"), [
         ("浏览器导航", esc(browser.get("documents", 0))),
         ("浏览器资源和后台请求", esc(browser.get("resources", 0))),
@@ -162,7 +180,7 @@ def write_reports(run_dir: Path, result: dict, *, export_json: bool = True) -> N
     problems = [
         e.get("reason") or e.get("message")
         for e in result.get("events", [])
-        if e.get("action") == "stop" or e.get("result") == "browser_error"
+        if e.get("action") in {"stop", "resource_limit"} or e.get("result") == "browser_error"
     ]
     notes = list(dict.fromkeys(filter(None, [*problems, *result.get("notes", [])])))
     body += "<h2>检测结果</h2>"

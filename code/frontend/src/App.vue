@@ -25,7 +25,12 @@ const form = reactive({
   algorithm: 'bfs',
   seed: null,
   max_pages: 20,
-  max_requests: 150,
+  max_requests: 1000,
+  max_resource_requests: 200,
+  module_request_limit: 40,
+  module_request_limits: {},
+  exploration_timeout_seconds: 60,
+  module_timeout_seconds: 30,
   timeout_seconds: 180,
   request_delay_ms: 300,
   modules: [],
@@ -86,6 +91,13 @@ function payload() {
     seed: form.seed === null || form.seed === '' ? null : Number(form.seed),
     max_pages: Number(form.max_pages),
     max_requests: Number(form.max_requests),
+    max_resource_requests: Number(form.max_resource_requests),
+    module_request_limit: Number(form.module_request_limit),
+    module_request_limits: Object.fromEntries(form.modules
+      .filter(id => form.module_request_limits[id] != null)
+      .map(id => [id, Number(form.module_request_limits[id])])),
+    exploration_timeout_seconds: Number(form.exploration_timeout_seconds),
+    module_timeout_seconds: Number(form.module_timeout_seconds),
     timeout_seconds: Number(form.timeout_seconds),
     request_delay_ms: Number(form.request_delay_ms),
     modules: [...form.modules],
@@ -339,16 +351,42 @@ onUnmounted(() => clearInterval(timer))
               <el-input-number v-model="form.max_pages" :min="1" :max="100" controls-position="right" />
             </div>
             <div class="field-block">
-              <label>请求预算</label>
-              <el-input-number v-model="form.max_requests" :min="1" :max="1000" controls-position="right" />
+              <label>全局请求上限（次）</label>
+              <el-input-number v-model="form.max_requests" :min="1" :max="10000" controls-position="right" />
             </div>
             <div class="field-block">
-              <label>运行上限（秒）</label>
+              <label>资源请求上限（次）</label>
+              <el-input-number v-model="form.max_resource_requests" :min="0" :max="5000" controls-position="right" />
+            </div>
+            <div class="field-block">
+              <label>每模块默认请求额度（次）</label>
+              <el-input-number v-model="form.module_request_limit" :min="1" :max="1000" controls-position="right" />
+            </div>
+            <div class="field-block">
+              <label>探索时间上限（秒）</label>
+              <el-input-number v-model="form.exploration_timeout_seconds" :min="1" :max="1800" controls-position="right" />
+            </div>
+            <div class="field-block">
+              <label>每模块时间上限（秒）</label>
+              <el-input-number v-model="form.module_timeout_seconds" :min="1" :max="1800" controls-position="right" />
+            </div>
+            <div class="field-block">
+              <label>任务总时间上限（秒）</label>
               <el-input-number v-model="form.timeout_seconds" :min="15" :max="1800" controls-position="right" />
             </div>
             <div class="field-block">
               <label>探测间隔（毫秒）</label>
               <el-input-number v-model="form.request_delay_ms" :min="0" :max="10000" controls-position="right" />
+            </div>
+          </div>
+          <p class="section-desc">资源额度用完后继续探索页面；某模块用完额度后继续下一模块。全局请求或任务时间达到上限时结束任务。</p>
+          <div v-if="form.modules.length" class="settings-grid">
+            <div v-for="option in moduleOptions.filter(item => form.modules.includes(item.id))"
+              :key="option.id" class="field-block">
+              <label>{{ option.label }}请求额度（可单独设置）</label>
+              <el-input-number v-model="form.module_request_limits[option.id]"
+                :placeholder="String(form.module_request_limit)" :min="1" :max="1000"
+                controls-position="right" />
             </div>
           </div>
           <el-collapse class="advanced">
@@ -401,6 +439,20 @@ onUnmounted(() => clearInterval(timer))
         </div>
 
         <template v-if="selected?.status === 'completed'">
+          <div v-if="result.request_usage?.module_counts" class="result-block">
+            <div class="result-title"><h3>额度使用情况</h3></div>
+            <p>全局 {{ result.request_usage.total }} / {{ result.request_usage.limit }} 次；
+              资源 {{ result.request_usage.browser.resources }} / {{ result.request_usage.browser.resource_limit }} 次</p>
+            <div v-for="option in moduleOptions.filter(item => result.modules?.includes(item.id))"
+              :key="option.id" class="source-item">
+              <strong>{{ option.label }}</strong>
+              <span>{{ result.module_results?.[option.id]?.status === 'not_run' ? '未运行' :
+                result.module_results?.[option.id]?.status === 'interrupted' ? '执行中断' : '执行结束' }}</span>
+              <small>检测请求 {{ result.module_results?.[option.id]?.requests ?? 0 }} /
+                {{ result.request_usage.module_limits?.[option.id] ?? '—' }}；
+                {{ result.module_results?.[option.id]?.reason || '未记录影响执行的问题' }}</small>
+            </div>
+          </div>
           <div class="result-block">
             <div class="result-title"><h3>发现与待复核线索</h3><span>{{ visibleFindings.length }} 项</span></div>
             <div v-if="!visibleFindings.length" class="quiet">此次未得到证据充分的错误或漏洞。</div>

@@ -87,13 +87,16 @@ class TargetProcess:
                 self._log_file.write(line + "\n")
                 self._log_file.flush()
 
-    def wait_ready(self, timeout: float = 25.0) -> None:
+    def wait_ready(self, timeout: float = 25.0, budget=None) -> None:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if self.process and self.process.poll() is not None:
                 raise RuntimeError(f"目标进程在就绪前退出，代码 {self.process.returncode}")
             try:
-                with httpx.Client(timeout=2, follow_redirects=False) as client:
+                if budget and not budget.take("readiness"):
+                    raise RuntimeError(budget.global_reason())
+                with httpx.Client(timeout=max(0.01, min(2, deadline - time.monotonic())),
+                                  follow_redirects=False) as client:
                     response = client.get(self.config.target_url)
                 if response.status_code < 600:
                     return

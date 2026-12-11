@@ -14,6 +14,7 @@ from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
 from .crawler import Budget
+from .browser import launch_browser
 from .models import JobConfig, Module
 from .scope import Scope, is_public_url
 
@@ -57,9 +58,8 @@ class ProbeEngine:
         self.progress = progress
         self.findings: list[dict] = []
         self.notes: list[str] = []
-        self.deadline = time.monotonic() + max(
-            0, config.timeout_seconds - crawl_result.get("elapsed_seconds", 0)
-        )
+        self.module_results: dict[str, dict] = {}
+        self.deadline = budget.deadline
         self.client = httpx.Client(
             timeout=8, follow_redirects=False,
             headers={"User-Agent": "WebTestPlatform/0.1 (authorised testing)"},
@@ -80,13 +80,17 @@ class ProbeEngine:
     def request(self, method: str, url: str, *, params: dict | None = None,
                 files: dict | None = None,
                 headers: dict[str, str] | None = None) -> Response | None:
-        if (time.monotonic() >= self.deadline
-                or not self.scope.allows(url) or not self.budget.take()):
+        if not self.scope.allows(url):
             return None
         if self.config.request_delay_ms:
-            time.sleep(self.config.request_delay_ms / 1000)
+            time.sleep(min(self.config.request_delay_ms / 1000, self.budget.remaining()))
+        if not self.budget.take():
+            return None
         try:
-            kwargs: dict = {"follow_redirects": False}
+            kwargs: dict = {
+                "follow_redirects": False,
+                "timeout": max(0.01, min(8, self.budget.remaining())),
+            }
             if headers:
                 kwargs["headers"] = headers
             if method == "GET":
@@ -99,7 +103,7 @@ class ProbeEngine:
                 body = bytearray()
                 for chunk in response.iter_bytes():
                     body.extend(chunk)
-                    if len(body) >= MAX_BODY:
+                    if len(body) >= MAX_BODY or self.budget.remaining() <= 0:
                         break
                 text = body[:MAX_BODY].decode(
                     response.encoding or "utf-8", errors="replace"
@@ -133,12 +137,16 @@ class ProbeEngine:
         }
         try:
             for module in self.config.modules:
-                if time.monotonic() >= self.deadline:
-                    self.notes.append("时间预算已耗尽，后续模块未执行")
-                    break
-                if self.budget.count >= self.budget.maximum:
-                    self.notes.append("请求预算已耗尽，后续模块未执行")
-                    break
+                reason = self.budget.global_reason()
+                if reason:
+                    self.module_results[module.value] = {
+                        "status": "not_run", "reason": reason, "requests": 0,
+                    }
+                    continue
+                self.budget.start_module(module.value)
+                self.deadline = self.budget.module_deadline
+                before_notes = len(self.notes)
+                before = time.monotonic()
                 self.progress({
                     "phase": "probing", "module": module.value,
                     "requests": self.budget.count,
@@ -147,8 +155,20 @@ class ProbeEngine:
                 try:
                     actions[module]()
                 except Exception as exc:
-                    self.notes.append(f"{module.value} 检测器异常：{type(exc).__name__}: {exc}")
+                    self.budget.blocked[module.value] = f"检测器异常：{type(exc).__name__}: {exc}"
+                reason = self.budget.blocked.get(module.value, "")
+                if not reason and time.monotonic() >= self.deadline:
+                    reason = "运行时间已达到上限"
+                details = self.notes[before_notes:]
+                self.module_results[module.value] = {
+                    "status": "interrupted" if reason else "completed",
+                    "reason": "；".join([reason, *details]).strip("；"),
+                    "requests": self.budget.module_counts[module.value],
+                    "limit": self.budget.module_limits.get(module.value, self.budget.module_limit),
+                    "elapsed_seconds": round(time.monotonic() - before, 2),
+                }
         finally:
+            self.budget.active_module = None
             self.close()
         return self.findings, self.notes
 
@@ -240,24 +260,21 @@ class ProbeEngine:
                             break
 
     def _browser_marker(self, url: str, variable: str) -> bool:
-        if (time.monotonic() >= self.deadline
-                or not self.scope.allows(url) or not self.budget.take()):
+        if time.monotonic() >= self.deadline or not self.scope.allows(url):
             return False
         try:
             with sync_playwright() as playwright:
-                browser = playwright.chromium.launch(headless=True)
+                browser = launch_browser(playwright)
                 context = browser.new_context()
                 if self.crawl.get("cookies"):
                     context.add_cookies(self.crawl["cookies"])
                 page = context.new_page()
-                page.route(
+                context.route(
                     "**/*",
-                    lambda route: route.continue_()
-                    if (not route.request.is_navigation_request()
-                        or self.scope.allows(route.request.url))
-                    else route.abort(),
+                    self._route_browser_request,
                 )
-                page.goto(url, wait_until="domcontentloaded", timeout=10000)
+                page.goto(url, wait_until="domcontentloaded",
+                          timeout=max(1, min(10000, int(self.budget.remaining() * 1000))))
                 page.wait_for_timeout(300)
                 result = bool(page.evaluate(f"Boolean(window.{variable})"))
                 context.close()
@@ -265,6 +282,15 @@ class ProbeEngine:
                 return result
         except PlaywrightError:
             return False
+
+    def _route_browser_request(self, route) -> None:
+        request = route.request
+        if request.is_navigation_request() and not self.scope.allows(request.url):
+            route.abort()
+        elif self.budget.take("request" if request.is_navigation_request() else "resource"):
+            route.continue_()
+        else:
+            route.abort()
 
     def check_info_leak(self) -> None:
         paths = {
@@ -369,13 +395,12 @@ class ProbeEngine:
                         ))
 
     def _browser_redirect(self, url: str) -> bool:
-        if (time.monotonic() >= self.deadline
-                or not self.scope.allows(url) or not self.budget.take()):
+        if time.monotonic() >= self.deadline or not self.scope.allows(url):
             return False
         escaped = False
         try:
             with sync_playwright() as playwright:
-                browser = playwright.chromium.launch(headless=True)
+                browser = launch_browser(playwright)
                 page = browser.new_page()
 
                 def route_request(route):
@@ -386,11 +411,12 @@ class ProbeEngine:
                             escaped = True
                         route.abort()
                     else:
-                        route.continue_()
+                        self._route_browser_request(route)
 
                 page.route("**/*", route_request)
                 try:
-                    page.goto(url, wait_until="domcontentloaded", timeout=8000)
+                    page.goto(url, wait_until="domcontentloaded",
+                              timeout=max(1, min(8000, int(self.budget.remaining() * 1000))))
                     page.wait_for_timeout(350)
                 except PlaywrightError:
                     pass
