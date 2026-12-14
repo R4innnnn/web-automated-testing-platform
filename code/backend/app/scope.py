@@ -44,7 +44,7 @@ def validate_authorization(config: JobConfig) -> None:
         raise ValueError("公开网址的主动安全检测需要授权声明")
     if origin(proof.allowed_origin) != origin(config.target_url):
         raise ValueError("授权域名与目标网址不一致")
-    if not urlparse(config.target_url).path.startswith(proof.allowed_path_prefix):
+    if not Scope(config).allows(config.target_url):
         raise ValueError("目标路径不在授权范围内")
 
 

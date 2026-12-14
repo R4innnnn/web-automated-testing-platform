@@ -83,7 +83,7 @@ class ProbeEngine:
         if not self.scope.allows(url):
             return None
         if self.config.request_delay_ms:
-            time.sleep(min(self.config.request_delay_ms / 1000, self.budget.remaining()))
+            self.budget.stop.wait(min(self.config.request_delay_ms / 1000, self.budget.remaining()))
         if not self.budget.take():
             return None
         try:

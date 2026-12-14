@@ -1,6 +1,7 @@
 <script setup>
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
-import { ElMessage } from 'element-plus'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { createJobFeed } from './jobFeed.js'
 
 const moduleOptions = [
   { id: 'sqli', label: 'SQL 注入', detail: '参数对照与数据库错误' },
@@ -49,9 +50,19 @@ const authorization = reactive({
 })
 const authorizationVisible = ref(false)
 const loading = ref(false)
-const jobs = ref([])
-const selected = ref(null)
-let timer = null
+const feed = createJobFeed()
+const { jobs, selected, syncError, openJob, page, pageSize, total } = feed
+const running = computed(() => jobs.value.filter(job => ['running', 'cancelling'].includes(job.status)))
+const queued = computed(() => jobs.value.filter(job => job.status === 'queued').reverse())
+const history = computed(() => jobs.value.filter(job => ['completed', 'failed', 'cancelled'].includes(job.status)))
+const search = ref('')
+const statusFilter = ref('')
+const busyIds = reactive(new Set())
+const overview = ref(null)
+const historyPanel = ref(null)
+const applySearch = () => feed.changeHistory(1, pageSize.value, search.value, statusFilter.value)
+const submittedAt = value => new Date(value).toLocaleString('zh-CN', { hour12: false })
+const queueNumber = computed(() => queued.value.findIndex(job => job.id === selected.value?.id) + 1)
 
 const targetUrl = computed(() => form.mode === 'url' ? form.url : form.ready_url)
 const isPublic = computed(() => {
@@ -71,8 +82,9 @@ const authNeeded = computed(() =>
 )
 const phaseText = {
   queued: '排队中', running: '运行中', completed: '已完成', failed: '失败',
+  cancelling: '取消中', cancelled: '已取消',
   starting: '启动目标', source_analysis: '分析源码',
-  exploring: '探索页面', probing: '安全检测'
+  exploring: '探索页面', probing: '安全检测', reporting: '生成报告'
 }
 const statusText = value => phaseText[value] || value || '未开始'
 const severityText = { high: '高', medium: '中', low: '低' }
@@ -83,6 +95,37 @@ const visibleFindings = computed(() =>
 const suppressedFindings = computed(() =>
   (result.value.findings || []).filter(item => item.suppressed)
 )
+
+async function viewHistory(id) {
+  await openJob(id)
+  await nextTick()
+  if (selected.value?.id === id) overview.value?.scrollIntoView({ block: 'start' })
+}
+
+async function manageJob(job, action) {
+  if (busyIds.has(job.id)) return
+  const deleting = action === 'delete'
+  const verb = deleting ? '删除' : '取消'
+  const hint = deleting
+    ? '将永久删除这条历史及其报告、截图和任务日志。不会删除待测源码或其他任务。'
+    : '排队任务会立即移出队列。正在执行的任务会停止后续操作，等待资源清理。'
+  try {
+    await ElMessageBox.confirm(hint + ' 目标为 ' + job.target,
+      verb + '任务 #' + job.id.slice(0, 8) + '？', {
+        confirmButtonText: '确认' + verb, cancelButtonText: '返回', type: 'warning'
+      })
+  } catch { return }
+  busyIds.add(job.id)
+  try {
+    const data = await feed.changeJob(job.id, action)
+    ElMessage.success(deleting ? '已删除任务及其文件'
+      : data.status === 'cancelling' ? '已请求取消，正在清理资源' : '任务已取消')
+  } catch (error) {
+    ElMessage.error(error.message || verb + '失败')
+  } finally {
+    busyIds.delete(job.id)
+  }
+}
 
 function payload() {
   const data = {
@@ -147,6 +190,7 @@ async function begin() {
       const u = new URL(targetUrl.value)
       authorization.allowed_origin = u.origin
       authorization.allowed_path_prefix = '/'
+      authorization.acknowledged = false
     } catch {}
     authorizationVisible.value = true
     return
@@ -155,6 +199,7 @@ async function begin() {
 }
 
 async function createJob() {
+  if (loading.value) return
   if (authNeeded.value &&
       (!authorization.acknowledged || authorization.details.trim().length < 8)) {
     ElMessage.warning('请填写授权依据并确认测试范围')
@@ -169,39 +214,18 @@ async function createJob() {
     })
     const data = await response.json()
     if (!response.ok) {
-      const message = typeof data.detail === 'string'
-        ? data.detail : JSON.stringify(data.detail)
+      const message = Array.isArray(data.detail)
+        ? data.detail.map(item => item.msg).join('，') : data.detail
       throw new Error(message)
     }
     authorizationVisible.value = false
     ElMessage.success('任务已创建')
-    await refreshJobs()
-    await openJob(data.id)
+    feed.notifyChange()
+    openJob(data.id)
   } catch (error) {
     ElMessage.error(error.message || '创建任务失败')
   } finally {
     loading.value = false
-  }
-}
-
-async function refreshJobs() {
-  try {
-    const response = await fetch('/api/jobs')
-    if (response.ok) jobs.value = await response.json()
-  } catch {}
-}
-
-async function openJob(id) {
-  try {
-    const response = await fetch('/api/jobs/' + encodeURIComponent(id))
-    if (response.ok) selected.value = await response.json()
-  } catch {}
-}
-
-async function poll() {
-  await refreshJobs()
-  if (selected.value?.id && ['queued', 'running'].includes(selected.value.status)) {
-    await openJob(selected.value.id)
   }
 }
 
@@ -221,7 +245,8 @@ async function markFalsePositive(finding) {
       { method: 'POST' }
     )
     if (!response.ok) throw new Error('标记失败')
-    await openJob(selected.value.id)
+    feed.notifyChange()
+    await feed.refresh()
     ElMessage.success('已标记；后续相同目标与发现会自动隐藏')
   } catch (error) {
     ElMessage.error(error.message)
@@ -236,18 +261,16 @@ async function restoreFinding(finding) {
       { method: 'DELETE' }
     )
     if (!response.ok) throw new Error('恢复失败')
-    await openJob(selected.value.id)
+    feed.notifyChange()
+    await feed.refresh()
     ElMessage.success('已恢复发现')
   } catch (error) {
     ElMessage.error(error.message)
   }
 }
 
-onMounted(() => {
-  poll()
-  timer = setInterval(poll, 2000)
-})
-onUnmounted(() => clearInterval(timer))
+onMounted(feed.mount)
+onUnmounted(feed.unmount)
 </script>
 
 <template>
@@ -281,7 +304,7 @@ onUnmounted(() => clearInterval(timer))
           </el-radio-group>
           <div v-if="form.mode === 'url'" class="field-block">
             <label>目标网址</label>
-            <el-input v-model="form.url" placeholder="http://127.0.0.1:8000/" clearable />
+            <el-input v-model="form.url" placeholder="http://127.0.0.1:8777/" clearable />
             <small>不选安全模块时，直接探索页面并捕获运行错误。</small>
           </div>
           <template v-else>
@@ -303,7 +326,7 @@ onUnmounted(() => clearInterval(timer))
             </div>
             <div class="field-block">
               <label>就绪网址</label>
-              <el-input v-model="form.ready_url" placeholder="http://127.0.0.1:8000/" clearable />
+              <el-input v-model="form.ready_url" placeholder="http://127.0.0.1:8777/" clearable />
             </div>
             <div class="field-block">
               <label>覆盖率报告（可选）</label>
@@ -410,12 +433,33 @@ onUnmounted(() => clearInterval(timer))
       </section>
 
       <section class="right-panel">
-        <div class="overview-head">
+        <div ref="overview" class="overview-head">
           <div>
             <div class="eyebrow">运行概览</div>
             <h2>测试进度与发现</h2>
           </div>
-          <el-button text @click="refreshJobs">刷新</el-button>
+          <div>
+            <el-button text @click="historyPanel.scrollIntoView()">任务历史</el-button>
+            <el-button text @click="feed.refresh()">刷新</el-button>
+          </div>
+        </div>
+        <p v-if="syncError" class="error-box" role="alert">{{ syncError }}</p>
+        <div v-if="running.length || queued.length" class="queue-panel">
+          <p class="queue-summary">
+            {{ running[0]?.status === 'cancelling' ? '取消中' : '运行中' }} {{ running.length }} · 排队中 {{ queued.length }} · 按提交顺序执行
+          </p>
+          <div class="queue-list">
+            <div v-for="job in [...running, ...queued]" :key="job.id" class="job-row">
+              <button class="history-item" :aria-pressed="selected?.id === job.id" @click="openJob(job.id)">
+                <span class="history-status" :class="job.status"></span>
+                <small>#{{ job.id.slice(0, 8) }}</small>
+                <span class="history-target" :title="job.target">{{ job.target }}</span>
+                <small>{{ statusText(job.status) }}</small>
+              </button>
+              <el-button text type="danger" size="small" :disabled="job.status === 'cancelling'"
+                :loading="busyIds.has(job.id)" @click="manageJob(job, 'cancel')">取消</el-button>
+            </div>
+          </div>
         </div>
         <div v-if="selected" class="job-summary">
           <div class="summary-top">
@@ -429,16 +473,22 @@ onUnmounted(() => clearInterval(timer))
             <div><strong>{{ selected.progress?.findings ?? visibleFindings.length }}</strong><span>发现</span></div>
           </div>
           <p v-if="selected.status === 'running'" class="phase">正在{{ statusText(selected.progress?.phase) }}…</p>
+          <p v-if="queueNumber" class="phase">等待执行，排队第 {{ queueNumber }} 位</p>
+          <p v-if="selected.status === 'cancelling'" class="phase">正在等待当前操作结束并清理资源…</p>
+          <p v-if="selected.status === 'cancelled'" class="phase">任务已取消，保留最后记录的进度，未发布完整报告。</p>
           <p v-if="selected.error" class="error-box">{{ selected.error }}</p>
           <a v-if="selected.status === 'completed'" :href="reportUrl()" target="_blank" class="report-link">打开完整 HTML 报告 ↗</a>
         </div>
         <div v-else class="empty-current">
           <div class="empty-icon">⌁</div>
-          <h3>还没有运行中的任务</h3>
-          <p>左侧填写目标，开始后将在这里显示过程和结果。</p>
+          <h3>{{ jobs.length ? '请选择任务查看详情' : '暂无任务' }}</h3>
+          <p>可以从下方选择任务，或在左侧创建新任务。</p>
         </div>
 
         <template v-if="selected?.status === 'completed'">
+          <p v-if="result.pages?.length === 0" class="error-box">
+            {{ result.notes?.find(note => note.startsWith('未成功加载任何页面')) || '未成功加载任何页面，无法评估页面运行情况。' }}
+          </p>
           <div v-if="result.request_usage?.module_counts" class="result-block">
             <div class="result-title"><h3>额度使用情况</h3></div>
             <p>全局 {{ result.request_usage.total }} / {{ result.request_usage.limit }} 次；
@@ -455,7 +505,7 @@ onUnmounted(() => clearInterval(timer))
           </div>
           <div class="result-block">
             <div class="result-title"><h3>发现与待复核线索</h3><span>{{ visibleFindings.length }} 项</span></div>
-            <div v-if="!visibleFindings.length" class="quiet">此次未得到证据充分的错误或漏洞。</div>
+            <div v-if="!visibleFindings.length" class="quiet">{{ result.pages?.length === 0 ? '页面测试未获得有效结果。' : '此次未得到证据充分的错误或漏洞。' }}</div>
             <el-collapse v-else>
               <el-collapse-item v-for="finding in visibleFindings" :key="finding.id"
                 :name="finding.id">
@@ -512,14 +562,38 @@ onUnmounted(() => clearInterval(timer))
           </div>
         </template>
 
-        <div class="history">
-          <div class="result-title"><h3>最近任务</h3><span>{{ jobs.length }}</span></div>
-          <button v-for="job in jobs" :key="job.id" class="history-item" @click="openJob(job.id)">
-            <span class="history-status" :class="job.status"></span>
-            <span class="history-target">{{ job.target }}</span>
-            <small>{{ statusText(job.status) }}</small>
-          </button>
-          <div v-if="!jobs.length" class="quiet">暂无任务记录</div>
+        <div ref="historyPanel" class="history">
+          <div class="result-title"><h3>任务历史</h3><span>共 {{ total }} 条</span></div>
+          <form class="history-tools" @submit.prevent="applySearch">
+            <el-input v-model="search" clearable maxlength="300" placeholder="搜索网址或任务编号"
+              aria-label="搜索网址或任务编号" @clear="applySearch" />
+            <el-select v-model="statusFilter" aria-label="历史任务状态" @change="applySearch">
+              <el-option label="全部状态" value="" />
+              <el-option v-for="s in ['completed', 'failed', 'cancelled']" :key="s" :label="statusText(s)" :value="s" />
+            </el-select>
+            <el-button native-type="submit" type="primary" plain>搜索</el-button>
+          </form>
+          <div v-for="job in history" :key="job.id" class="job-row">
+            <button class="history-item" :aria-pressed="selected?.id === job.id" @click="viewHistory(job.id)">
+              <span class="history-status" :class="job.status"></span>
+              <span class="history-target" :title="job.target">{{ job.target }}
+                <small>#{{ job.id.slice(0, 8) }} · {{ submittedAt(job.created_at) }}</small>
+              </span>
+              <small>{{ statusText(job.status) }}</small>
+            </button>
+            <el-button text type="danger" size="small" :loading="busyIds.has(job.id)"
+              @click="manageJob(job, 'delete')">删除</el-button>
+          </div>
+          <div v-if="!history.length" class="quiet">暂无符合条件的历史任务</div>
+          <div class="history-pages">
+            <el-select :model-value="pageSize" size="small" aria-label="每页条数"
+              @change="size => feed.changeHistory(1, size)">
+              <el-option v-for="size in [5, 10, 20, 50]" :key="size" :value="size" :label="size + ' 条/页'" />
+            </el-select>
+            <el-pagination small background layout="prev, pager, next" :pager-count="5"
+              :total="total" :current-page="page" :page-size="pageSize"
+              @update:current-page="n => feed.changeHistory(n)" />
+          </div>
         </div>
       </section>
     </main>

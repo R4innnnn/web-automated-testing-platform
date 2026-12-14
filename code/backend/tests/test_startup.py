@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import errno
 import importlib.util
 import io
-from contextlib import nullcontext
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -14,11 +15,15 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
 
-def test_free_port_allows_start(monkeypatch):
-    def refused(*args, **kwargs):
-        raise ConnectionRefusedError()
-    monkeypatch.setattr(module.socket, "create_connection", refused)
-    assert module.check_service("platform") == 0
+@pytest.mark.parametrize("service,port", [("platform", 8000), ("fixture", 8777)])
+def test_free_port_never_waits_for_connect(monkeypatch, service, port):
+    connect = Mock(side_effect=TimeoutError("timed out"))
+    bind = Mock()
+    monkeypatch.setattr(module.socket, "create_connection", connect)
+    monkeypatch.setattr(module.socket.socket, "bind", bind)
+    assert module.check_service(service) == 0
+    bind.assert_called_once_with(("127.0.0.1", port))
+    connect.assert_not_called()
 
 
 @pytest.mark.parametrize("body,expected", [
@@ -27,10 +32,27 @@ def test_free_port_allows_start(monkeypatch):
     (b'<html>unrelated application</html>', 1),
 ])
 def test_occupied_port_is_only_reused_when_service_matches(monkeypatch, body, expected):
-    monkeypatch.setattr(module.socket, "create_connection",
-                        lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(module.socket.socket, "bind",
+                        Mock(side_effect=OSError(errno.EADDRINUSE, "in use")))
     class Opener:
         def open(self, *args, **kwargs):
             return io.BytesIO(body)
     monkeypatch.setattr(module, "build_opener", lambda *args: Opener())
     assert module.check_service("platform") == expected
+
+
+def test_busy_port_health_timeout_blocks_duplicate_start(monkeypatch, capsys):
+    monkeypatch.setattr(module.socket.socket, "bind",
+                        Mock(side_effect=OSError(errno.EADDRINUSE, "in use")))
+    opener = Mock()
+    opener.open.side_effect = TimeoutError("timed out")
+    monkeypatch.setattr(module, "build_opener", lambda *args: opener)
+    assert module.check_service("platform") == 1
+    assert "findstr :8000" in capsys.readouterr().out
+
+
+def test_other_bind_errors_do_not_allow_start(monkeypatch, capsys):
+    monkeypatch.setattr(module.socket.socket, "bind",
+                        Mock(side_effect=OSError(errno.EADDRNOTAVAIL, "unavailable")))
+    assert module.check_service("fixture") == 1
+    assert "unavailable" in capsys.readouterr().out

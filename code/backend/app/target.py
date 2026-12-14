@@ -97,12 +97,16 @@ class TargetProcess:
                     raise RuntimeError(budget.global_reason())
                 with httpx.Client(timeout=max(0.01, min(5, deadline - time.monotonic())),
                                   follow_redirects=False) as client:
-                    response = client.get(self.config.target_url)
-                if response.status_code < 600:
-                    return
+                    with client.stream("GET", self.config.target_url) as response:
+                        if response.status_code < 600:
+                            return
             except httpx.HTTPError:
                 pass
-            time.sleep(0.5)
+            if budget:
+                budget.stop.wait(0.5)
+                budget.check_cancelled()
+            else:
+                time.sleep(0.5)
         raise RuntimeError("目标在限定时间内未就绪")
 
     def crash_evidence(self) -> dict | None:

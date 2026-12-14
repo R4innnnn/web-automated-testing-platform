@@ -178,6 +178,7 @@ def crawl(config: JobConfig, run_dir: Path, scope: Scope, budget: Budget,
             1, min(12000, int((explore_deadline - time.monotonic()) * 1000))
         ))
         page.on("pageerror", lambda error: page_errors.append(str(error)[:500]))
+        budget.check_cancelled()
         auth_status = _login(page, config, scope, events)
         while frontier and len(pages) < config.max_pages:
             if time.monotonic() >= explore_deadline:
@@ -203,6 +204,7 @@ def crawl(config: JobConfig, run_dir: Path, scope: Scope, budget: Budget,
                 response = page.goto(url, wait_until="domcontentloaded",
                                      timeout=min(12000, remaining_ms))
                 page.wait_for_timeout(150)
+                budget.check_cancelled()
                 final_url = page.url
                 if not scope.allows(final_url):
                     events.append({"action": "navigate", "url": url,
@@ -294,6 +296,7 @@ def crawl(config: JobConfig, run_dir: Path, scope: Scope, budget: Budget,
                         "url": url, "evidence": target_process.crash_evidence(),
                     })
                     break
+        budget.check_cancelled()
         cookies = context.cookies()
         browser.close()
     if budget.resource_blocked:

@@ -97,6 +97,18 @@ def test_normal_url_job_reports_navigation_resource_and_runtime_error(tmp_path, 
                 detail = client.get(f"/api/jobs/{job['id']}/artifact/finding-001.html")
                 assert detail.status_code == 200
                 assert "<td>HTTP 状态</td><td>500</td>" in detail.text
+
+                # A successful readiness check alone does not mean a page was tested.
+                response = client.post("/api/jobs", json={
+                    "mode": "url", "url": target, "max_requests": 1,
+                })
+                stopped = wait_job(client, response.json()["id"])
+                assert stopped["status"] == "completed"
+                assert stopped["result"]["pages"] == []
+                assert stopped["progress"]["requests"] == 1
+                html = client.get(f"/api/jobs/{stopped['id']}/report").text
+                assert "未成功加载任何页面" in html
+                assert "任务全局请求上限已达到" in html
         finally:
             site.shutdown()
             worker.join(timeout=4)

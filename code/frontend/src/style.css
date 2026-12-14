@@ -117,11 +117,32 @@ button, input, textarea { font: inherit; }
 .history { margin-top: 18px; }
 .history-item { width: 100%; display: flex; align-items: center; gap: 10px; text-align: left; background: none; border: 0; border-top: 1px solid #eef1f3; padding: 13px 0; cursor: pointer; }
 .history-item:hover { color: #087981; }
+.history-item[aria-pressed="true"] { color: #087981; background: #eef9f7; }
+.queue-summary { color: #166d70; font-size: 13px; margin: 0 0 12px; }
+.history-status.queued { background: #c48b35; }
 .history-status { width: 7px; height: 7px; background: #78a9bc; border-radius: 50%; }
 .history-status.completed { background: #34ad83; }
 .history-status.failed { background: #d56360; }
 .history-target { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 11px; }
 .history-item small { color: #9aa8b2; font-size: 10px; }
+.queue-panel { margin: 0 0 16px; }
+.queue-list { max-height: 240px; overflow: auto; }
+.job-row { display: flex; align-items: center; border-top: 1px solid #e7edf0; gap: 6px; }
+.job-row .history-item { flex: 1; min-width: 0; border: 0; padding: 12px 6px; border-radius: 6px; }
+.job-row .history-item small { color: #576e7a; flex-shrink: 0; }
+.history .history-target { font-size: 13px; }
+.history-target small { display: block; margin-top: 5px; }
+.status-pill.cancelled, .status-pill.cancelling { background: #edf0f3; color: #586576; }
+.history-status.cancelled, .history-status.cancelling { background: #8491a1; }
+.history-tools, .history-pages { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.history-tools { margin: 16px 0; }
+.history-tools .el-input { flex: 1 1 150px; }
+.history-tools .el-select { width: 115px; }
+.history-pages { justify-content: space-between; margin-top: 14px; }
+.history-pages .el-select { width: 100px; }
+.history, .overview-head { scroll-margin-top: 24px; }
+.overview-head { flex-wrap: wrap; gap: 8px; }
+.el-message-box__message { overflow-wrap: anywhere; }
 .dialog-lead { color: #697f90; line-height: 1.7; font-size: 13px; margin-top: 0; }
 :root { --el-color-primary: #087981; --el-border-radius-base: 8px; }
 @media (max-width: 1050px) {

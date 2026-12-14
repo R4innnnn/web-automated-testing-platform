@@ -47,12 +47,14 @@ RULES: dict[str, list[tuple[str, str, str]]] = {
 RULES["TypeScript"] = RULES["JavaScript"]
 
 
-def scan_source(root_string: str, limit: int = 3000) -> dict:
+def scan_source(root_string: str, limit: int = 3000, *, checkpoint=None) -> dict:
     root = Path(root_string).resolve()
     candidates: list[dict] = []
     counts: dict[str, int] = {}
     visited = 0
     for path in root.rglob("*"):
+        if checkpoint:
+            checkpoint()
         if visited >= limit:
             break
         if not path.is_file() or path.is_symlink() or any(part in IGNORED for part in path.parts):
@@ -67,6 +69,8 @@ def scan_source(root_string: str, limit: int = 3000) -> dict:
         except OSError:
             continue
         for number, line in enumerate(lines, start=1):
+            if checkpoint and number % 256 == 0:
+                checkpoint()
             for kind, pattern, message in RULES[language]:
                 if re.search(pattern, line):
                     candidates.append({

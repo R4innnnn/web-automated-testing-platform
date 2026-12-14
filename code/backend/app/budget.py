@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import time
+from concurrent.futures import CancelledError
 from dataclasses import dataclass, field
+from threading import Event
 
 
 @dataclass
@@ -20,6 +22,11 @@ class Budget:
     documents: int = 0
     readiness: int = 0
     resource_blocked: int = 0
+    stop: Event = field(default_factory=Event, repr=False)
+
+    def check_cancelled(self) -> None:
+        if self.stop.is_set():
+            raise CancelledError()
 
     def __post_init__(self) -> None:
         self.deadline = time.monotonic() + self.timeout_seconds
@@ -33,10 +40,14 @@ class Budget:
         )
 
     def remaining(self) -> float:
+        if self.stop.is_set():
+            return 0
         deadline = self.module_deadline if self.active_module else self.deadline
         return max(0, deadline - time.monotonic())
 
     def global_reason(self) -> str:
+        if self.stop.is_set():
+            return "用户已取消任务"
         if time.monotonic() >= self.deadline:
             return "任务运行时间已达到上限"
         if self.count >= self.maximum:

@@ -111,6 +111,10 @@ class JobConfig(BaseModel):
                     raise ValueError("目标必须是 HTTP(S) 网址")
                 if parsed.username or parsed.password:
                     raise ValueError("请在登录配置中填写账号，不要放入网址")
+                try:
+                    parsed.port
+                except ValueError as exc:
+                    raise ValueError("目标网址的端口无效") from exc
         self.modules = list(dict.fromkeys(self.modules))
         if any(value < 1 or value > 1000 for value in self.module_request_limits.values()):
             raise ValueError("单模块请求额度须在 1 到 1000 之间")
