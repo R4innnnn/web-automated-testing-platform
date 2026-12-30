@@ -9,4 +9,7 @@ __pycache__/
 coverage.xml
 *.log
 prompt/资料/*.pdf
+/video/independent-quotas.webm
+/video/platform-demo.webm
+/video/report-review.webm
 
