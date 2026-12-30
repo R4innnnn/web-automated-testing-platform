@@ -13,6 +13,7 @@ from playwright.sync_api import sync_playwright
 
 from .models import JobConfig
 from .budget import Budget
+from .functional import Journey
 from .browser import launch_browser
 from .scope import Scope
 
@@ -114,6 +115,11 @@ def _login(page, config: JobConfig, scope: Scope, events: list[dict]) -> str:
         submit = login.submit_selector or 'button[type="submit"],input[type="submit"]'
         page.locator(submit).first.click(timeout=5000)
         page.wait_for_timeout(400)
+        if config.workflow or config.backend_url:
+            try:
+                page.wait_for_load_state("networkidle", timeout=5000)
+            except PlaywrightError:
+                events.append({"action":"等待登录响应","result":"超时"})
         success = (
             login.success_text.lower() in page.content().lower()
             if login.success_text else
@@ -179,7 +185,9 @@ def crawl(config: JobConfig, run_dir: Path, scope: Scope, budget: Budget,
         ))
         page.on("pageerror", lambda error: page_errors.append(str(error)[:500]))
         budget.check_cancelled()
+        journey = Journey(page, target_process, scope, budget, explore_deadline)
         auth_status = _login(page, config, scope, events)
+        journey.logs()
         while frontier and len(pages) < config.max_pages:
             if time.monotonic() >= explore_deadline:
                 events.append({"action": "stop", "reason": "探索阶段时间上限已达到"})
@@ -195,6 +203,7 @@ def crawl(config: JobConfig, run_dir: Path, scope: Scope, budget: Budget,
                 if config.algorithm == "random" else 0
             )
             url = frontier.pop(index)
+            journey.stage = "页面 " + str(len(pages)+1) + " " + urlparse(url).path
             if url in seen or not scope.allows(url):
                 continue
             seen.add(url)
@@ -204,6 +213,7 @@ def crawl(config: JobConfig, run_dir: Path, scope: Scope, budget: Budget,
                 response = page.goto(url, wait_until="domcontentloaded",
                                      timeout=min(12000, remaining_ms))
                 page.wait_for_timeout(150)
+                journey.settle()
                 budget.check_cancelled()
                 final_url = page.url
                 if not scope.allows(final_url):
@@ -225,6 +235,10 @@ def crawl(config: JobConfig, run_dir: Path, scope: Scope, budget: Budget,
                     "html_length": len(html),
                 }
                 pages.append(item)
+                journey.add("页面", f"HTTP {status}")
+                journey.logs()
+                if len(pages) == 1 and config.workflow:
+                    journey.play(config.workflow, events)
                 events.append({"action": "navigate", "url": url,
                                "result": status, "state": key,
                                "screenshot": item["screenshot"]})
@@ -274,14 +288,9 @@ def crawl(config: JobConfig, run_dir: Path, scope: Scope, budget: Budget,
                         "url": final_url, "evidence": {"message": error},
                         "screenshot": item["screenshot"],
                     })
-                if target_process and target_process.crash_evidence():
-                    findings.append({
-                        "module": "runtime", "title": "目标进程退出",
-                        "severity": "high", "confidence": "observed",
-                        "url": final_url,
-                        "evidence": target_process.crash_evidence(),
-                        "screenshot": item["screenshot"],
-                    })
+                if target_process and target_process.exits():
+                    events.append({"action": "stop", "reason": "服务进程已退出", "url": final_url,
+                                   "screenshot": item["screenshot"]})
                     break
                 progress({"phase": "exploring", "pages": len(pages),
                           "requests": budget.count, "frontier": len(frontier)})
@@ -289,14 +298,12 @@ def crawl(config: JobConfig, run_dir: Path, scope: Scope, budget: Budget,
                 events.append({"action": "navigate", "url": url,
                                "result": "browser_error",
                                "message": str(exc)[:400]})
-                if target_process and target_process.crash_evidence():
-                    findings.append({
-                        "module": "runtime", "title": "目标进程退出",
-                        "severity": "high", "confidence": "observed",
-                        "url": url, "evidence": target_process.crash_evidence(),
-                    })
+                if target_process and target_process.exits():
+                    events.append({"action": "stop", "reason": "服务进程已退出", "url": url})
                     break
         budget.check_cancelled()
+        journey.logs()
+        findings.extend(journey.errors)
         cookies = context.cookies()
         browser.close()
     if budget.resource_blocked:
@@ -320,7 +327,8 @@ def crawl(config: JobConfig, run_dir: Path, scope: Scope, budget: Budget,
     return {
         "pages": pages, "forms": list(unique_forms.values()),
         "events": events, "findings": findings, "state_edges": state_edges,
-        "auth_status": auth_status, "cookies": cookies,
+        "auth_status": auth_status, "cookies": cookies, "trace": journey.trace,
+        "remaining_links": len(frontier),
         "browser_requests": {**browser_requests, "resource_limit": budget.resource_limit},
         "elapsed_seconds": round(time.monotonic() - started, 2),
     }

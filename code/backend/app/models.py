@@ -64,6 +64,12 @@ class LoginConfig(BaseModel):
     test_password: str | None = None
 
 
+class WorkflowStep(BaseModel):
+    action: Literal["click", "fill", "expect", "visit"]
+    target: str = Field(min_length=1, max_length=400)
+    value: str = Field(default="", max_length=500)
+
+
 class JobConfig(BaseModel):
     mode: Literal["url", "source"]
     url: str | None = None
@@ -86,6 +92,11 @@ class JobConfig(BaseModel):
     authorization: Authorization | None = None
     login: LoginConfig | None = None
     coverage_report: str | None = None
+    backend_coverage: str | None = None
+    backend_dir: str | None = None
+    backend_command: str | None = None
+    backend_url: str | None = None
+    workflow: list[WorkflowStep] = Field(default_factory=list, max_length=40)
     log_paths: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
@@ -115,6 +126,16 @@ class JobConfig(BaseModel):
                     parsed.port
                 except ValueError as exc:
                     raise ValueError("目标网址的端口无效") from exc
+        if self.workflow or self.backend_url or self.backend_command or self.backend_dir:
+            if self.modules or urlparse(self.target_url).hostname not in {"localhost", "127.0.0.1", "::1"}:
+                raise ValueError("业务流程和联动服务仅用于未勾选安全模块的本机功能测试")
+        if self.backend_url or self.backend_command or self.backend_dir:
+            u = urlparse(self.backend_url or "")
+            if (self.mode != "source" or u.scheme not in {"http","https"} or u.username
+                    or u.hostname not in {"localhost","127.0.0.1","::1"}):
+                raise ValueError("联动服务需要目录模式及本机 HTTP 就绪网址")
+            if self.backend_dir and not Path(self.backend_dir).is_dir():
+                raise ValueError("后端工作目录不存在")
         self.modules = list(dict.fromkeys(self.modules))
         if any(value < 1 or value > 1000 for value in self.module_request_limits.values()):
             raise ValueError("单模块请求额度须在 1 到 1000 之间")
@@ -126,6 +147,11 @@ class JobConfig(BaseModel):
 
     def public_view(self) -> dict:
         data = self.model_dump(mode="json")
+        for step in data["workflow"]:
+            step["value"] = None
+        if self.backend_url:
+            data["backend_url"] = redact_url(self.backend_url)
+        data["backend_command"] = None
         for name in ("url", "ready_url"):
             if data.get(name):
                 data[name] = redact_url(data[name])

@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -194,6 +194,10 @@ def artifact(job_id: str, file_path: str):
     if not item or item["status"] != "completed":
         raise HTTPException(status_code=404, detail="任务不存在")
     base = run_path(job_id).resolve()
+    if file_path == "index.html" and any(
+        row.get("requests") == 0 for row in item["result"].get("module_results", {}).values()
+    ):
+        return HTMLResponse(write_reports(base, item["result"], preview=True))
     path = (base / file_path).resolve()
     if not path.is_relative_to(base) or not path.is_file():
         raise HTTPException(status_code=404, detail="文件不存在")

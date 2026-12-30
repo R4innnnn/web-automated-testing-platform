@@ -9,12 +9,11 @@ from urllib.parse import urlsplit
 
 from .crawler import Budget, crawl
 from .models import JobConfig, redact_url
-from .probes import ProbeEngine
 from .report import write_reports
 from .scope import Scope, validate_authorization
 from .static_analysis import read_coverage, scan_source
 from .storage import is_suppressed, run_path, update_job
-from .target import TargetProcess
+from .functional import Services, coverage_label
 
 
 RUN_LOCK = threading.Lock()
@@ -37,6 +36,8 @@ def _deduplicate(findings: list[dict]) -> list[dict]:
             location, str(evidence.get("parameter", "")),
             str(evidence.get("cookie_name", "")),
         ])
+        if evidence.get("service"):
+            key_text += "|" + evidence["service"]
         key = hashlib.sha256(key_text.encode()).hexdigest()[:12]
         if key in seen:
             continue
@@ -81,7 +82,7 @@ def _run_job_locked(job_id: str, config: JobConfig, stop: threading.Event) -> No
         module_timeout_seconds=config.module_timeout_seconds,
     )
     output_dir = run_path(job_id)
-    process = TargetProcess(config, output_dir)
+    process = Services(config, output_dir)
     progress = {"phase": "starting", "pages": 0, "requests": 0, "findings": 0}
     started_modules: list[str] = []
     update_job(job_id, status="running", progress=progress)
@@ -98,8 +99,7 @@ def _run_job_locked(job_id: str, config: JobConfig, stop: threading.Event) -> No
         validate_authorization(config)
         scope = Scope(config)
         budget.check_cancelled()
-        process.start()
-        process.wait_ready(timeout=min(25, budget.remaining()), budget=budget)
+        process.prepare(budget)
         source_result = None
         if config.mode == "source":
             set_progress({"phase": "source_analysis"})
@@ -107,34 +107,67 @@ def _run_job_locked(job_id: str, config: JobConfig, stop: threading.Event) -> No
         set_progress({"phase": "exploring"})
         crawled = crawl(config, output_dir, scope, budget, set_progress, process)
         budget.check_cancelled()
-        if config.modules:
+        probe_findings, notes, module_results = [], [], {}
+        if config.modules and process.exits():
+            notes.append("服务已退出，未执行可选模块。")
+        elif config.modules:
             set_progress({"phase": "probing", "pages": len(crawled["pages"])})
-        engine = ProbeEngine(config, scope, budget, crawled, output_dir, set_progress)
-        probe_findings, notes = engine.run()
+            try:
+                from .probes import ProbeEngine
+            except (ImportError, re.error, SyntaxError) as exc:
+                raise RuntimeError(f"可选模块加载失败，未执行检测：{exc}") from exc
+            engine = ProbeEngine(config, scope, budget, crawled, output_dir, set_progress)
+            probe_findings, notes = engine.run()
+            module_results = engine.module_results
         if not crawled["pages"]:
             reason = next((e.get("reason") or e.get("message") for e in crawled["events"]
                            if e.get("action") == "stop" or e.get("result") == "browser_error"), None)
             notes.append("未成功加载任何页面，无法评估页面运行情况。"
                          + (reason or budget.global_reason() or "请检查目标地址和浏览器日志。"))
         set_progress({"phase": "reporting", "pages": len(crawled["pages"])})
-        crashed = process.crash_evidence()
-        if crashed and not any(
-            item["title"] == "目标进程退出" for item in crawled["findings"]
-        ):
+        process.stop(cancelled=stop.is_set())
+        budget.check_cancelled()
+        exits = process.exits()
+        for item in exits:
+            if item["kind"] == "normal":
+                notes.append(item["service"] + "进程正常退出，后续页面可能未覆盖。")
+        crashes = process.crashes()
+        for crashed in crashes:
             crawled["findings"].append({
-                "module": "runtime", "title": "目标进程退出",
+                "module": "runtime", "title": "目标进程异常退出",
                 "severity": "high", "confidence": "observed",
-                "url": config.target_url, "evidence": crashed,
+                "url": config.backend_url if crashed["service"] == "后端" else config.target_url,
+                "evidence": crashed,
             })
         for error in process.new_log_errors():
+            if any(error.get("log_path") == ("backend.log" if item["service"] == "后端" else "target.log")
+                   and error.get("message") in item["log_tail"] for item in crashes):
+                continue
             crawled["findings"].append({
                 "module": "runtime", "title": "服务端日志出现致命异常",
                 "severity": "high", "confidence": "observed",
                 "url": config.target_url, "evidence": error,
             })
-        process.stop()
         budget.check_cancelled()
         coverage = read_coverage(config.coverage_report)
+        sides = {}
+        if config.mode == "source":
+            sides = {"前端": coverage_label(coverage),
+                     "后端": coverage_label(read_coverage(config.backend_coverage))}
+        steps = [e for e in crawled["events"] if e["action"].startswith("步骤 ")]
+        passed = sum(e["result"] == "通过" for e in steps)
+        summary = (f"登录：{crawled['auth_status']} · 导航 {len(crawled['pages'])}/{config.max_pages} 页"
+                   f" · 剩余链接 {crawled['remaining_links']} · 业务步骤通过 {passed}/{len(config.workflow)}"
+                   f" · 已选模块 {len(config.modules)} · 模块请求 {budget.usage()['checks']} 次。")
+        if not crawled["remaining_links"]:
+            summary += "当前队列已空，不能推断全站覆盖。"
+        for event in crawled["events"]:
+            if event.get("action") in ("stop","resource_limit"):
+                summary += event.get("reason","") + "。"
+        for code, outcome in module_results.items():
+            if code != "config" and outcome.get("status") == "completed" and outcome.get("requests") == 0:
+                outcome["status"] = "no_requests"
+                outcome["reason"] = outcome.get("reason") or "无主动请求记录，不能据此排除风险"
         findings = _deduplicate(crawled["findings"] + probe_findings)
         for finding in findings:
             budget.check_cancelled()
@@ -146,11 +179,13 @@ def _run_job_locked(job_id: str, config: JobConfig, stop: threading.Event) -> No
             "pages": crawled["pages"], "events": crawled["events"],
             "state_edges": crawled["state_edges"],
             "auth_status": crawled["auth_status"],
+            "scope_summary":summary, "trace":crawled["trace"],
+            "preflight":process.checks, "coverage_by_side":sides,
             "findings": findings,
             "static_analysis": source_result, "coverage": coverage,
             "notes": notes,
             "started_modules": started_modules,
-            "module_results": engine.module_results,
+            "module_results": module_results, "process_exits": exits,
             "request_usage": budget.usage(),
             "limits": {
                 "pages": config.max_pages,
@@ -172,8 +207,12 @@ def _run_job_locked(job_id: str, config: JobConfig, stop: threading.Event) -> No
         # The scheduler publishes the terminal state after process cleanup.
         return
     except Exception as exc:
+        if stop.is_set():
+            return
         error = str(exc).replace(config.target_url, redact_url(config.target_url))
         update_job(job_id, status="failed", error=_sanitize(f"{type(exc).__name__}: {error}"),
-                   progress={**progress, "phase": "failed", "requests": budget.count})
+                   progress={**progress, "phase": "failed", "requests": budget.count,
+                             "process_exits": process.exits(),
+                             "crashes": _sanitize(process.crashes())})
     finally:
-        process.stop()
+        process.stop(cancelled=stop.is_set())

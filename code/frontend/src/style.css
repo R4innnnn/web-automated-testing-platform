@@ -5,6 +5,9 @@
   font-synthesis: none;
 }
 * { box-sizing: border-box; }
+.workflow-step { display:flex; gap:6px; margin:10px 0; flex-wrap:wrap; }
+.workflow-step .el-input { flex:1 1 135px; }
+.result-block details { overflow-wrap:anywhere; }
 body { margin: 0; }
 button, input, textarea { font: inherit; }
 .app-shell { min-height: 100vh; }

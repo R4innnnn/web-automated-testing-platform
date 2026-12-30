@@ -36,6 +36,8 @@ const form = reactive({
   request_delay_ms: 300,
   modules: [],
   coverage_report: '',
+  backend_dir: '', backend_url: '', backend_command: '', backend_coverage: '',
+  workflow: [],
   log_paths_text: '',
   login: {
     login_url: '', username: '', password: '',
@@ -159,6 +161,12 @@ function payload() {
   const login = Object.fromEntries(
     Object.entries(form.login).filter(([, value]) => String(value).trim())
   )
+  if (form.mode === 'source') {
+    for (const name of ['backend_dir','backend_url','backend_command','backend_coverage']) {
+      if (form[name].trim()) data[name] = form[name].trim()
+    }
+  }
+  if (form.workflow.length) data.workflow = form.workflow
   if (Object.keys(login).length) data.login = login
   if (authNeeded.value) data.authorization = { ...authorization }
   return data
@@ -329,9 +337,20 @@ onUnmounted(feed.unmount)
               <el-input v-model="form.ready_url" placeholder="http://127.0.0.1:8777/" clearable />
             </div>
             <div class="field-block">
-              <label>覆盖率报告（可选）</label>
+              <label>前端覆盖率报告（可选）</label>
               <el-input v-model="form.coverage_report" placeholder="coverage.xml / lcov.info / JaCoCo XML" />
             </div>
+            <div class="field-block"><label>后端覆盖率报告</label>
+              <el-input v-model="form.backend_coverage" placeholder="后端 coverage.xml / LCOV / JaCoCo" />
+            </div>
+            <el-collapse class="advanced">
+              <el-collapse-item title="联动后端 · 本机功能测试" name="backend">
+                <p>先检查后端，再启动页面。使用现有后端时只填就绪网址。</p>
+                <div class="field-block"><label>后端就绪网址</label><el-input v-model="form.backend_url" placeholder="http://127.0.0.1:5000/health" /></div>
+                <div class="field-block"><label>后端工作目录</label><el-input v-model="form.backend_dir" placeholder="默认使用源码目录" /></div>
+                <div class="field-block"><label>后端启动命令</label><el-input v-model="form.backend_command" placeholder="留空则连接现有服务" /></div>
+              </el-collapse-item>
+            </el-collapse>
             <div class="field-block">
               <label>目标日志文件（可选）</label>
               <el-input v-model="form.log_paths_text" placeholder="PHP、Java 或服务器日志路径；多个路径用逗号分隔" />
@@ -414,6 +433,9 @@ onUnmounted(feed.unmount)
           </div>
           <el-collapse class="advanced">
             <el-collapse-item title="登录与专用测试账号（可选）" name="login">
+              <div class="field-block"><label>用户名选择器（可选）</label><el-input v-model="form.login.username_selector" /></div>
+              <div class="field-block"><label>密码选择器（可选）</label><el-input v-model="form.login.password_selector" /></div>
+              <div class="field-block"><label>登录按钮选择器（可选）</label><el-input v-model="form.login.submit_selector" /></div>
               <div class="field-block"><label>登录网址</label><el-input v-model="form.login.login_url" placeholder="http://localhost/login.php" /></div>
               <div class="settings-grid">
                 <div class="field-block"><label>登录用户名</label><el-input v-model="form.login.username" /></div>
@@ -426,6 +448,19 @@ onUnmounted(feed.unmount)
               <small>账号仅用于本次运行；密码不会写入任务记录或报告。认证探测只作用于专用测试账号。</small>
             </el-collapse-item>
           </el-collapse>
+        </div>
+        <div class="panel-card">
+          <h3>业务流程</h3>
+          <p class="quiet">本机普通功能测试专用。在首个页面加载后依次执行，失败即停止后续步骤。请使用测试数据。</p>
+          <div v-for="(step,i) in form.workflow" :key="i" class="workflow-step">
+            <el-select v-model="step.action" style="width: 92px">
+              <el-option v-for="(label,key) in {visit:'访问',click:'点击',fill:'填写',expect:'断言'}" :key="key" :value="key" :label="label"/>
+            </el-select>
+            <el-input v-model="step.target" :placeholder="step.action === 'visit' ? '同站路径' : step.action === 'expect' ? '应显示的文字' : 'CSS 选择器'" />
+            <el-input v-if="step.action === 'fill'" v-model="step.value" placeholder="表单内容"/>
+            <el-button text @click="form.workflow.splice(i,1)">移除</el-button>
+          </div>
+          <el-button :disabled="form.workflow.length>=40" @click="form.workflow.push({action:'visit',target:'',value:''})">添加步骤</el-button>
         </div>
         <el-button type="primary" size="large" class="start-button" :loading="loading" @click="begin">
           开始测试 <span class="arrow">→</span>
@@ -486,6 +521,14 @@ onUnmounted(feed.unmount)
         </div>
 
         <template v-if="selected?.status === 'completed'">
+          <div v-if="result.scope_summary" class="result-block">
+            <h3>本次范围与限制</h3><p>{{ result.scope_summary }}</p>
+            <p v-for="(v,k) in result.preflight" :key="k">{{ k }} · {{ v }}</p>
+            <p v-for="(v,k) in result.coverage_by_side" :key="k">{{ k }}行覆盖率 · {{ v }}</p>
+            <details v-if="result.trace?.length"><summary>页面、接口和日志时间线</summary>
+              <p v-for="(row,i) in result.trace" :key="i" class="quiet">{{ row.join(' · ') }}</p>
+            </details>
+          </div>
           <p v-if="result.pages?.length === 0" class="error-box">
             {{ result.notes?.find(note => note.startsWith('未成功加载任何页面')) || '未成功加载任何页面，无法评估页面运行情况。' }}
           </p>
@@ -497,7 +540,8 @@ onUnmounted(feed.unmount)
               :key="option.id" class="source-item">
               <strong>{{ option.label }}</strong>
               <span>{{ result.module_results?.[option.id]?.status === 'not_run' ? '未运行' :
-                result.module_results?.[option.id]?.status === 'interrupted' ? '执行中断' : '执行结束' }}</span>
+                result.module_results?.[option.id]?.status === 'interrupted' ? '执行中断' :
+                result.module_results?.[option.id]?.requests === 0 ? '未发出检测请求' : '执行结束' }}</span>
               <small>检测请求 {{ result.module_results?.[option.id]?.requests ?? 0 }} /
                 {{ result.request_usage.module_limits?.[option.id] ?? '—' }}；
                 {{ result.module_results?.[option.id]?.reason || '未记录影响执行的问题' }}</small>
@@ -546,7 +590,7 @@ onUnmounted(feed.unmount)
               </div>
             </div>
           </div>
-          <div v-if="result.coverage" class="result-block">
+          <div v-if="result.coverage && !result.coverage_by_side" class="result-block">
             <div class="result-title"><h3>覆盖率</h3></div>
             <p>{{ result.coverage.status === 'available' ? result.coverage.line_rate + '% 行覆盖率' : result.coverage.reason }}</p>
           </div>

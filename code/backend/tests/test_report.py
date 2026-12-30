@@ -49,6 +49,7 @@ def test_report_explains_findings_and_interrupted_checks(tmp_path):
 class ReportSite(BaseHTTPRequestHandler):
     def do_GET(self):
         pages = {
+            "/flow": (200, "text/html", """<input id="q"><button onclick="fetch('/error').then(()=>document.querySelector('p').textContent='done')">Run</button><p></p>"""),
             "/": (200, "text/html", '<link rel="stylesheet" href="/style.css">'
                   '<a href="/error">Error page</a><a href="/database">Database page</a>'),
             "/style.css": (200, "text/css", "body { color: #17243a; }"),
@@ -109,6 +110,27 @@ def test_normal_url_job_reports_navigation_resource_and_runtime_error(tmp_path, 
                 html = client.get(f"/api/jobs/{stopped['id']}/report").text
                 assert "未成功加载任何页面" in html
                 assert "任务全局请求上限已达到" in html
+
+                response = client.post("/api/jobs", json={
+                    "mode":"url", "url":target+"flow", "workflow":[
+                        {"action":"fill","target":"#q","value":"demo"},
+                        {"action":"click","target":"button"},
+                        {"action":"expect","target":"done"},
+                    ],
+                })
+                done = wait_job(client, response.json()["id"])
+                assert "业务步骤通过 3/3" in done["result"]["scope_summary"]
+                assert any(row[2] == "接口" and "500" in row[3] for row in done["result"]["trace"])
+                assert any(f["title"] == "接口返回 5xx" for f in done["result"]["findings"])
+                assert "demo" not in str(done["config"]["workflow"])
         finally:
             site.shutdown()
             worker.join(timeout=4)
+
+
+def test_preview_without_active_requests(tmp_path):
+    result = {"modules":["sqli"],"started_modules":["sqli"],
+              "module_results":{"sqli":{"status":"completed","requests":0,"limit":40}}}
+    html = write_reports(tmp_path,result,preview=True)
+    assert "未发出检测请求" in html and "未检出漏洞" not in html
+    assert not (tmp_path/"index.html").exists()

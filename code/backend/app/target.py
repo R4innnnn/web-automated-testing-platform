@@ -42,7 +42,8 @@ def guess_command(root: Path, ready_url: str) -> str:
 
 
 class TargetProcess:
-    def __init__(self, config: JobConfig, output_dir: Path):
+    def __init__(self, config: JobConfig, output_dir: Path, role="target"):
+        self.role = role
         self.config = config
         self.output_dir = output_dir
         self.process: subprocess.Popen | None = None
@@ -51,6 +52,8 @@ class TargetProcess:
         self._log_file = None
         self._log_offsets: dict[Path, int] = {}
         self._reader_thread: threading.Thread | None = None
+        self._stop_reason = None
+        self.ready = False
 
     def start(self) -> None:
         for raw_path in self.config.log_paths:
@@ -67,12 +70,13 @@ class TargetProcess:
         )
         if not self.command:
             raise ValueError("没有可用的启动命令")
-        self._log_file = (self.output_dir / "target.log").open("w", encoding="utf-8")
+        self._log_file = (self.output_dir / f"{self.role}.log").open("w", encoding="utf-8")
         flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
         self.process = subprocess.Popen(
             self.command, shell=True, cwd=root, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, encoding="utf-8",
             errors="replace", bufsize=1, creationflags=flags,
+            start_new_session=os.name != "nt",
         )
         self._reader_thread = threading.Thread(target=self._read_output, daemon=True)
         self._reader_thread.start()
@@ -87,11 +91,13 @@ class TargetProcess:
                 self._log_file.write(line + "\n")
                 self._log_file.flush()
 
-    def wait_ready(self, timeout: float = 25.0, budget=None) -> None:
+    def wait_ready(self, timeout: float = 25.0, budget=None) -> int:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if self.process and self.process.poll() is not None:
-                raise RuntimeError(f"目标进程在就绪前退出，代码 {self.process.returncode}")
+            if budget:
+                budget.check_cancelled()
+            if outcome := self.exit_info():
+                raise RuntimeError(f"就绪前{outcome['description']}，退出码 {outcome['exit_code']}")
             try:
                 if budget and not budget.take("readiness"):
                     raise RuntimeError(budget.global_reason())
@@ -99,7 +105,8 @@ class TargetProcess:
                                   follow_redirects=False) as client:
                     with client.stream("GET", self.config.target_url) as response:
                         if response.status_code < 600:
-                            return
+                            self.ready = True
+                            return response.status_code
             except httpx.HTTPError:
                 pass
             if budget:
@@ -109,13 +116,21 @@ class TargetProcess:
                 time.sleep(0.5)
         raise RuntimeError("目标在限定时间内未就绪")
 
+    def exit_info(self) -> dict | None:
+        if self.process is None or (code := self.process.poll()) is None:
+            return None
+        kind = self._stop_reason or ("normal" if code == 0 else "abnormal")
+        labels = {"normal": "正常退出", "abnormal": "异常退出",
+                  "cancelled": "主动取消", "cleanup": "平台清理"}
+        return {"kind": kind, "exit_code": code, "description": labels[kind],
+                "stage": "运行中" if self.ready else "就绪前"}
+
     def crash_evidence(self) -> dict | None:
-        if self.process and self.process.poll() is not None:
-            return {
-                "exit_code": self.process.returncode,
-                "log_tail": list(self.lines)[-40:],
-                "command": self.command,
-            }
+        info = self.exit_info()
+        if info and info["kind"] == "abnormal":
+            if self._reader_thread:
+                self._reader_thread.join(timeout=0.5)
+            return {**info, "log_tail": list(self.lines.copy())[-40:]}
         return None
 
     def new_log_errors(self) -> list[dict]:
@@ -129,8 +144,9 @@ class TargetProcess:
         for path, offset in self._log_offsets.items():
             try:
                 with path.open("rb") as handle:
-                    handle.seek(min(offset, path.stat().st_size))
+                    handle.seek(offset if offset <= path.stat().st_size else 0)
                     chunk = handle.read(500_000).decode("utf-8", errors="replace")
+                    self._log_offsets[path] = handle.tell()
                 for line in chunk.splitlines():
                     if pattern.search(line):
                         errors.append({"log_path": str(path), "message": line[:500]})
@@ -138,20 +154,26 @@ class TargetProcess:
                 continue
         return errors[:20]
 
-    def stop(self) -> None:
+    def stop(self, cancelled=False) -> None:
         if self.process and self.process.poll() is None:
+            self._stop_reason = self._stop_reason or ("cancelled" if cancelled else "cleanup")
             if os.name == "nt":
                 subprocess.run(
                     ["taskkill", "/PID", str(self.process.pid), "/T", "/F"],
                     capture_output=True, timeout=8, check=False,
                 )
             else:
-                self.process.terminate()
+                import signal
+                try:
+                    os.killpg(self.process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
                 try:
                     self.process.wait(timeout=5)
                 except subprocess.TimeoutExpired:
-                    self.process.kill()
+                    os.killpg(self.process.pid, signal.SIGKILL)
+            self.process.wait(timeout=5)
         if self._reader_thread:
             self._reader_thread.join(timeout=2)
-        if self._log_file:
+        if self._log_file and not (self._reader_thread and self._reader_thread.is_alive()):
             self._log_file.close()

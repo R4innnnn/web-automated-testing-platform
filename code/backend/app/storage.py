@@ -148,7 +148,8 @@ def request_cancel(job_id: str) -> str | None:
         if row["status"] not in ("queued", "running"):
             return row["status"]
         status = "cancelled" if row["status"] == "queued" else "cancelling"
-        progress = {**json.loads(row["progress_json"]), "phase": status}
+        progress = {**json.loads(row["progress_json"]), "phase": status,
+                    "termination": "cancelled"}
         db.execute("UPDATE jobs SET status=?, updated_at=?, progress_json=? WHERE id=?",
                    (status, now(), json.dumps(progress), job_id))
         db.commit()
